@@ -167,6 +167,13 @@ in
         wants = [ "network-online.target" ]
           ++ lib.optionals (bakedHostKeys != [ ]) [ "nixos-persistent-keys.service" ];
         after = [ "network-online.target" ];
+        # The overlay worker's retry loop (and the rescue operator's
+        # ls) can fire repeated failed mount attempts during the
+        # network-dark window; the default 5-per-10s start limit must
+        # not kill the mount permanently (same reasoning as the
+        # sharedMounts mounts below).
+        startLimitIntervalSec = 0;
+        startLimitBurst = 0;
       }
     ])
     # SHARED NFS MOUNTS (cluster.sharedMounts: mountpoint -> server-side
@@ -232,14 +239,49 @@ in
         where = where;
         # No idle timeout: once a session has its home open, an unmount
         # (and the re-mount churn under it) is worse than staying up.
-        # Ordered after network-online so the automount is not armed
-        # during the network-dark boot window (best effort; the mount
-        # unit's disabled start-rate limit is the real self-healing).
-        wantedBy = [ "remote-fs.target" ];
-        wants = [ "network-online.target" ];
-        after = [ "network-online.target" ];
+        # NOT wanted by any target and carrying NO ordering edges: the
+        # automount is armed post-network by the nixos-nfs-automounts
+        # oneshot below. Two hard-won reasons (blh3, Dec 2026):
+        # 1. After=network-online.target on an automount creates an
+        #    ordering CYCLE: the NixOS automount generator treats the
+        #    automount as LOCAL (Before=local-fs.target, which sits
+        #    upstream of sysinit), so the chain loops through the whole
+        #    early boot. systemd "broke" the cycle by DELETING
+        #    NetworkManager.service/start and local-fs.target/start --
+        #    the node booted with no network manager at all and could
+        #    never recover. Mount UNITS may keep network-online ordering
+        #    (nfs mounts are correctly treated as remote); automounts
+        #    must not.
+        # 2. An armed-but-unmountable autofs (network dark) poisons
+        #    namespace setup for every sandboxed service: ProtectHome/
+        #    ProtectSystem bind-mounts crossing the dead autofs fail
+        #    with ENODEV -> status 226/NAMESPACE (NetworkManager and
+        #    node_exporter both died this way). Arming only after the
+        #    network is up means the first access mounts successfully;
+        #    services never see a dead autofs.
+        wantedBy = [ ];
       }) sharedMounts)
   ];
+
+  # Arms the shared NFS automounts once the network is up (see the
+  # automount comments above for why arming must be late). Arming
+  # itself never touches the network, so a spuriously-early
+  # network-online is harmless: the automount arms, and accesses
+  # retry (start-rate limit is disabled on the mount units) until
+  # the network is genuinely there.
+  systemd.services.nixos-nfs-automounts = lib.mkIf (sharedMounts != { }) {
+    description = "Arm shared NFS automounts after the network is up";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = lib.concatMapStrings (where:
+      "systemctl start '${lib.removePrefix "/" where}.automount' || true\n"
+    ) (lib.attrNames sharedMounts);
+  };
 
   # Start-rate limit is disabled on the shared NFS mount units (see
   # the mount definitions above): an access fired during the boot's
@@ -251,7 +293,13 @@ in
 
   # Baked-in ssh host keys: copied from the stable external source into
   # the store by the build (stable across image rebuilds) and installed
-  # at a fixed path, 0600. (One module, one assignment.)
+  # at a fixed path, 0600. (One module, one assignment.) The site
+  # /etc/issue rides the same mkMerge: it replaces the netboot module's
+  # banner, which claims the "nixos" and "root" accounts have empty
+  # passwords -- TRUE for the generic installer image, FALSE for site
+  # images (both accounts are deliberately locked; admin access is ssh
+  # with a registered key). The lie sent the first on-site console
+  # debugging session in circles.
   environment.etc = lib.mkMerge [
     (lib.mkIf (bakedHostKeys != [ ]) (
       builtins.listToAttrs (map (keyPath: {
@@ -262,6 +310,17 @@ in
         };
       }) bakedHostKeys)
     ))
+    (lib.mkIf (cluster != null) {
+      "issue".text = ''
+
+        Network-booted cluster node.
+        Console logins are disabled by policy: root's password is locked
+        and local accounts carry no password hashes. Administrative
+        access is ssh with a registered key. For hands-on work, an
+        emergency root shell may be available on the serial console
+        (systemd.debug_shell) when the boot cmdline enables it.
+      '';
+    })
   ];
 
   # The hostname comes from the kernel cmdline (systemd.hostname=,
