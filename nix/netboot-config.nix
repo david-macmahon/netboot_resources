@@ -14,9 +14,10 @@
 #
 # CLUSTER FEATURES: beyond identity, the config renders data-driven
 # cluster features from the `cluster` argument (shared NFS mounts,
-# per-label local-disk mounts, LDAP, admin users, time/syslog,
-# mdadm/rdma, node exporter, and the netboot-persistent.target
-# activation point) -- every feature is inert without cluster data.
+# per-label local-disk mounts, LDAP, admin users, the shared admin
+# shadow, time/syslog, mdadm/rdma, node exporter, and the
+# netboot-persistent.target activation point) -- every feature is inert
+# without cluster data.
 #
 # The stock udev module is replaced by a patched copy
 # (./udev-nixos-patched.nix): the build host's kernel 4.4 cannot run
@@ -90,6 +91,21 @@ let
   # site-specific; the SITE is in ch.nix.
   ldap = if cluster == null then null else cluster.ldap or null;
   adminUsers = if cluster == null then [ ] else cluster.adminUsers or [ ];
+
+  # SHARED SHADOW: the local admin accounts' password entries live in ONE
+  # server-side file (<persistentRoot>/by-shared/etc/shadow, rendered by
+  # the apply script from the head node's password store -- its own
+  # /etc/shadow by default) -- never in the
+  # image (the initrd is world-downloadable over HTTP and the nix store is
+  # world-readable; a hash there is a hash cracked offline), never per-node
+  # (DRY: one copy at any fleet size). At boot the overlay worker below
+  # transiently NFS-mounts that directory read-only, merges the entries
+  # over the image's hash-less admin placeholders, and bind-mounts the
+  # result over /etc/shadow. Inert unless the cluster declares adminUsers.
+  adminNames = map (u: u.name) adminUsers;
+  sharedShadowSrc =
+    if cluster == null || adminNames == [ ] then null
+    else "${cluster.nfsServer}:${cluster.persistentRoot}/by-shared/etc";
   # LDAP users (by uid name) that need sudo: rendered as members of
   # the local wheel group entry. A local group listing an LDAP name
   # works without a local user -- NSS resolves the member list by
@@ -491,8 +507,12 @@ in
       };
       # mountpoint(1) and mount(8) come from util-linux, which is NOT in
       # the unit's default PATH -- without this the bind mount fails
-      # with "command not found" (verified on the first boot).
-      path = [ pkgs.util-linux ];
+      # with "command not found" (verified on the first boot). The
+      # shared-shadow step below additionally needs the nfs-utils
+      # mount.nfs4 helper (mount(8) finds helpers via PATH) and grep;
+      # coreutils tools (cat, chmod, timeout, ...) are already reachable
+      # (the existing sleep/mkdir/ln calls prove it).
+      path = [ pkgs.util-linux pkgs.nfs-utils pkgs.gnugrep ];
       script = let keydir = "/persistent/etc/ssh/netboot_host_keys"; in ''
         for attempt in 1 2 3; do
           if mountpoint -q ${bakedKeysDir}; then
@@ -515,6 +535,51 @@ in
               echo "nixos-persistent-keys: persistent machine-id presented"
             fi
         '' +
+        # SHARED SHADOW STEP (site builds that declare adminUsers only).
+        # Placement matters twice over: INSIDE the /persistent-reachable
+        # branch (the transient mount needs the network that /persistent
+        # already proves), and BEFORE the per-key early exits below
+        # (same rule as the machine-id step: a missing anchor key must
+        # not skip it).
+        (lib.optionalString (sharedShadowSrc != null) ''
+            # Merge the shared admin-shadow fragment over the image's
+            # hash-less admin placeholders and bind-mount the result
+            # over /etc/shadow: password auth for the admin accounts
+            # fleet-wide, from ONE server-side copy. Every failure mode
+            # degrades to "keep the image shadow" with a log line --
+            # this step must never break the key flip. Idempotent via
+            # the mountpoint guard (the worker can be re-dispatched).
+            smp=/run/shared-shadow-etc
+            if ! mountpoint -q /etc/shadow; then
+              umount "$smp" 2>/dev/null || true # stale mount from a killed earlier run
+              rm -rf "$smp" 2>/dev/null || true; mkdir -p "$smp"
+              # Transient read-only NFS mount, unmounted before the
+              # bind: nothing in the boot graph -- no mount unit, no
+              # automount (post-wedge rule: no new mount machinery).
+              # soft + short timeouts + timeout(1): an unreachable head
+              # node costs seconds here, never a hang.
+              if timeout 20 mount -t nfs4 -o ro,soft,timeo=50,retrans=2 ${sharedShadowSrc} "$smp" 2>/dev/null; then
+                if [ -s "$smp/shadow" ]; then
+                  ( umask 077
+                    grep -vE '^(${lib.concatStringsSep "|" adminNames}):' /etc/shadow > /run/shadow || true
+                    cat "$smp/shadow" >> /run/shadow )
+                  chmod 600 /run/shadow
+                  umount "$smp" 2>/dev/null || true
+                  mount --bind /run/shadow /etc/shadow \
+                    || echo "nixos-persistent-keys: WARNING: shadow bind failed; keeping image shadow"
+                  echo "nixos-persistent-keys: shared shadow merged and presented"
+                else
+                  umount "$smp" 2>/dev/null || true
+                  echo "nixos-persistent-keys: shared shadow empty or absent; keeping image shadow"
+                fi
+              else
+                umount "$smp" 2>/dev/null || true
+                echo "nixos-persistent-keys: shared shadow source unreachable; keeping image shadow"
+              fi
+            else
+              echo "nixos-persistent-keys: shared shadow already presented"
+            fi
+        '') +
         # CLUSTER FEATURE ACTIVATION: the anchor shadows rootfs paths for
         # per-node state. NetworkManager connection profiles (the fabric
         # addresses -- static keyfiles, not DHCP) are bind-mounted over

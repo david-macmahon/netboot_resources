@@ -70,6 +70,15 @@
 #   persistent dirs materialize <persistent-root>/by-mac/<mac> anchors and
 #                   <persistent-root>/<name> -> by-mac/<mac> symlinks, plus a
 #                   per-node ssh host key inside each anchor (generated once).
+#   shared shadow   render <persistent-root>/by-shared/etc/shadow from the
+#                   head node's password source (default /etc/shadow --
+#                   the head node IS the single source of truth for admin
+#                   passwords; override with NIX_NETBOOT_CLUSTER_SHADOW
+#                   for sites that keep a separate cluster-shadow file)
+#                   for exactly the registry's adminUsers -- ONE
+#                   fleet-wide password fragment that nodes merge over
+#                   their image shadow at boot. Mode 0600; content is
+#                   NEVER echoed or logged.
 #   dnsmasq         SIGHUP if only HUP-reloadable data changed; full
 #                   restart when netboot-registry.conf is newly installed
 #                   OR its content changed (config is not re-read on
@@ -106,6 +115,14 @@ provably matches the current registry sources.
 result states: missing/stale/older-generation -> rerun with --build;
 dangling/foreign -> refused (fix by hand: rm the symlink if intentional).
 apply requires root.
+
+Environment:
+  NIX_NETBOOT_CLUSTER_SHADOW   head-node password source for the shared
+                               admin password fragment (default:
+                               /etc/shadow -- the head node's own
+                               shadow; set it to e.g. /etc/cshadow on
+                               sites that keep a separate cluster
+                               shadow)
 EOF
   exit 2
 }
@@ -226,7 +243,7 @@ If intentional: rm $RESULT, then rerun."
     ART=$(readlink -f "$RESULT")
     missing=""
     for f in etc-hosts.managed exports.managed dnsmasq-registry.conf \
-             dnsmasq-registry.dhcp-hosts persistent-dirs; do
+             dnsmasq-registry.dhcp-hosts persistent-dirs admin-users; do
       [ -r "$ART/$f" ] || missing="$missing $f"
     done
     if [ -n "$missing" ]; then
@@ -352,6 +369,19 @@ fi
   die "persistent-dirs manifest has no persistent-root line"
 }
 
+# ---- shared shadow paths -----------------------------------------------------
+# ONE fleet-wide password fragment for the registry's adminUsers: rendered
+# from the head node's password source into the persistent tree, merged over
+# each node's image shadow at boot by the image's overlay worker. Password
+# changes therefore happen at the head node + re-apply -- never on nodes
+# (a node-side passwd would hit a bind-mounted shadow and fail, by design).
+# Default source is the head node's own /etc/shadow (it IS the source of
+# truth for local admin passwords here); the env override exists for sites
+# that keep a separate cluster-shadow file (e.g. /etc/cshadow).
+CSHADOW="${NIX_NETBOOT_CLUSTER_SHADOW:-/etc/shadow}"
+SHARED_SHADOW="$PROOT/by-shared/etc/shadow"
+ADMIN_NAMES=$(grep -v '^#' "$ART/admin-users" | awk 'NF')
+
 # ---- /etc/hosts ------------------------------------------------------------
 # New content = current file minus (our old marker block) minus (any line
 # for a registry IP carrying dotted names), with the fresh block inserted
@@ -442,6 +472,27 @@ if [ "$MODE" = diff ]; then
           fi
         fi
       done
+  echo "=== shared shadow under $PROOT ==="
+  if [ -z "$ADMIN_NAMES" ]; then
+    echo "  (no adminUsers declared; feature inert)"
+  else
+    if [ -r "$CSHADOW" ]; then
+      for u in $ADMIN_NAMES; do
+        if grep -q "^$u:" "$CSHADOW" 2>/dev/null; then
+          echo "  $u: entry present in $CSHADOW (will be rendered)"
+        else
+          echo "  $u: WARNING -- no entry in $CSHADOW (account stays password-less on nodes)"
+        fi
+      done
+    else
+      echo "  (cannot read $CSHADOW with this uid; run as root for a full preview)"
+    fi
+    if [ -f "$SHARED_SHADOW" ]; then
+      echo "  destination: $SHARED_SHADOW (present; REPLACED on apply)"
+    else
+      echo "  destination: $SHARED_SHADOW (absent; CREATED on apply)"
+    fi
+  fi
   if [ -n "$TFTPDIR" ]; then
     echo "=== TFTP tree under $TFTPDIR ==="
     if [ -d "$ART/pxelinux.cfg" ]; then
@@ -738,6 +789,45 @@ if [ -s "$TMP/mid-mismatch" ]; then
   exit 1
 fi
 echo "persistent: anchors + host keys + symlinks materialized under $PROOT"
+
+# ---- shared shadow -----------------------------------------------------------
+# ONE fleet-wide password fragment: the registry's adminUsers entries,
+# extracted from the head node's password source (default: its own
+# /etc/shadow) into <persistent-root>/by-shared/etc/shadow (mode 0600 root). The image's
+# overlay worker merges it over each node's image shadow at boot, so admin
+# passwords work on every node from this single copy. The whole-tree NFS
+# export already covers the path; no export change is needed. The content
+# is sensitive: it is never echoed, logged, or copied into the artifact
+# tree -- only counts and names are reported. Missing entries warn (the
+# account simply stays password-less on nodes); an unreadable or absent
+# source is fatal when adminUsers are declared, because silently skipping
+# the render would look exactly like a working feature.
+if [ -n "$ADMIN_NAMES" ]; then
+  [ -r "$CSHADOW" ] \
+    || die "adminUsers are declared but $CSHADOW is not readable -- cannot render the shared shadow (override the source with NIX_NETBOOT_CLUSTER_SHADOW)"
+  : > "$TMP/shared-shadow"
+  missing_entries=""
+  for u in $ADMIN_NAMES; do
+    line=$(grep "^$u:" "$CSHADOW" 2>/dev/null | head -n 1 || true)
+    if [ -n "$line" ]; then
+      printf '%s\n' "$line" >> "$TMP/shared-shadow"
+    else
+      missing_entries="$missing_entries $u"
+    fi
+  done
+  if [ -n "$missing_entries" ]; then
+    warn "no $CSHADOW entry for:${missing_entries} (those accounts stay password-less on nodes)"
+  fi
+  if [ -s "$TMP/shared-shadow" ]; then
+    mkdir -p "$PROOT/by-shared/etc"
+    install -m 600 "$TMP/shared-shadow" "$SHARED_SHADOW"
+    echo "persistent: shared shadow rendered -> $SHARED_SHADOW ($(grep -c . "$TMP/shared-shadow") entries)"
+  else
+    warn "shared shadow render produced no entries; destination left as-is"
+  fi
+else
+  echo "persistent: no adminUsers declared; shared shadow not managed"
+fi
 
 # ---- apply the exports change ---------------------------------------------
 # exportfs -ra re-reads the table live; no daemon restart needed. On

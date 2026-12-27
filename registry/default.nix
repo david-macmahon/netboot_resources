@@ -7,6 +7,8 @@
 #   etc-hosts.managed   managed block for /etc/hosts (marker-delimited)
 #   exports.managed     managed block for /etc/exports (marker-delimited)
 #   persistent-dirs     manifest of persistent-storage anchors to materialize
+#   admin-users         manifest of local admin account names (cluster
+#                       adminUsers) consumed by the shared-shadow render
 #   nixos-paths         TFTP/HTTP tree locations for the PXE artifacts
 #   pxelinux.cfg/<profile>     shared menu, per pxe profile in use
 #   pxe-symlinks        manifest of hexip -> shared-menu symlinks to manage
@@ -484,6 +486,21 @@ let
     (map (name: "${normMac checkedNodes.${name}.mac} ${checkedNodes.${name}.machineId}")
       (lib.filter (name: checkedNodes.${name}.machineId or null != null) nodeNames));
 
+  # Admin-users manifest: one name per line -- the cluster's local admin
+  # accounts (cluster.adminUsers). The apply script extracts exactly these
+  # entries from the head node's password store (its own /etc/shadow by
+  # default) into the SHARED SHADOW
+  # fragment (<persistentRoot>/by-shared/etc/shadow): ONE fleet-wide copy
+  # of the password data, which each node's overlay worker merges over its
+  # image shadow at boot. This manifest carries only NAMES -- hashes live
+  # solely in the head node's cluster shadow and in the rendered fragment.
+  adminUsersManifest = ''
+    # Registry-rendered admin account names (cluster.adminUsers in the
+    # cluster repo). GENERATED CONTENT, DO NOT EDIT; redeploy with the
+    # registry apply script.
+    ${lib.concatStringsSep "\n" (map (u: u.name) (cluster.adminUsers or [ ]))}
+  '';
+
   # ---- artifacts ---------------------------------------------------------------
 
   artifacts = pkgs.linkFarm "registry-artifacts" (
@@ -495,6 +512,7 @@ let
 
       { name = "persistent-dirs"; path = pkgs.writeText "persistent-dirs" persistentManifest; }
       { name = "machine-ids"; path = pkgs.writeText "machine-ids" machineIdsManifest; }
+      { name = "admin-users"; path = pkgs.writeText "admin-users" adminUsersManifest; }
     ]
     ++ lib.optionals (cluster ? nixos) [
       { name = "nixos-paths"; path = pkgs.writeText "nixos-paths" nixosPaths; }
