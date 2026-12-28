@@ -126,6 +126,15 @@ let
   useNodeExporter =
     if cluster == null then false else cluster.nodeExporter or false;
 
+  # DEBUG SHELL: which tty gets PID 1's early rescue shell
+  # (systemd.debug_shell= on the cmdline, rendered into every nixos
+  # pxe node's chain script by the registry). The handoff unit below
+  # releases it to the ordinary getty once multi-user is reached --
+  # rescue shell through the boot window and any wedged boot, login
+  # prompt on a healthy system. Null (generic builds, or clusters that
+  # omit the field) = stock behavior, no debug shell, no handoff.
+  debugShell = if cluster == null then null else cluster.nixos.debugShell or null;
+
   # Local directory the baked keys are embedded at (also the bind-mount
   # target of the overlay below). Mirrors the anchor-side path
   # <anchor>/etc/ssh/netboot_host_keys (the anchor shadows the rootfs
@@ -659,6 +668,34 @@ in
       OnUnitActiveSec = "2min";
       Unit = "nixos-persistent-keys.service";
     };
+  };
+
+  # DEBUG SHELL HANDOFF: the chain script's systemd.debug_shell=<tty>
+  # makes PID 1 spawn an unauthenticated root shell on the BMC serial
+  # console from the earliest userspace (debug-shell.service,
+  # Restart=always, WantedBy=sysinit.target via systemd-debug-generator).
+  # Left alone it stays for the whole boot; this unit is the other half
+  # of the deal: once multi-user is REACHED (i.e. only on a system that
+  # actually finished booting) the shell is released and the ordinary
+  # getty owns the console. A wedged boot never gets here, so the
+  # rescue shell survives exactly where it is needed. Post-boot rescue
+  # remains one power cycle away: the param re-arms the shell early on
+  # every boot. Explicit stop beats Restart=always. Ordered AFTER
+  # multi-user.target on purpose: it must never run (and thus never
+  # close the shell) while the boot is still in progress.
+  systemd.services."netboot-debug-shell-handoff" = lib.mkIf (debugShell != null) {
+    description = "Release the early debug shell once the system is booted";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "multi-user.target" ];
+    serviceConfig.Type = "oneshot";
+    script = ''
+      # Courtesy line on the console, so an operator mid-rescue sees
+      # WHY the shell is going away (the system just became healthy;
+      # finish over ssh or the getty login).
+      echo "netboot: multi-user reached; debug shell closing (getty/ssh take over)" > /dev/${debugShell} 2>/dev/null || true
+      systemctl stop debug-shell.service 2>/dev/null || true
+      echo "netboot-debug-shell-handoff: debug shell released to getty"
+    '';
   };
 
   # ------------------------------------------------------------------

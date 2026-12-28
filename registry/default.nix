@@ -437,7 +437,12 @@ let
         # ~500MB initrd in memory under BIOS+iPXE on the first boot
         # ("invalid magic at start of compressed archive" panic); with
         # nokaslr the kernel decompresses to its fixed address and boots.
-        set cmdline ${cluster.nixos.console} nokaslr systemd.hostname=${name}${lib.optionalString (mid != null) " systemd.machine_id=${mid}"}
+        # systemd.debug_shell= (when the cluster declares one) gives
+        # PID 1 an unauthenticated root shell on that tty from the
+        # earliest userspace -- the rescue instrument for wedged boots.
+        # The image's netboot-debug-shell-handoff unit releases it to
+        # the ordinary getty once multi-user is reached.
+        set cmdline ${cluster.nixos.console} nokaslr systemd.hostname=${name}${lib.optionalString (mid != null) " systemd.machine_id=${mid}"}${lib.optionalString ((cluster.nixos.debugShell or null) != null) " systemd.debug_shell=${cluster.nixos.debugShell}"}
         chain ${cluster.nixos.httpBaseUrl}/${prof}/netboot.ipxe
       '';
     }) pxeNodeNames;
