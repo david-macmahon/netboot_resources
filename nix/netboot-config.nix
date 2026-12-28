@@ -363,50 +363,6 @@ in
         Netboot: NixOS ${config.system.nixos.release}, ${profileName} profile
       '';
     })
-    # systemd >= 258: when PID 1 starts a service on a TTY whose unit
-    # declares no TERM, it "makes up" one -- and for a SERIAL tty that
-    # means interrogating the console first with an XTGETTCAP probe
-    # (DCS +q with hex-encoded "name" = 6E616D65), then waiting out an
-    # answer. On IPMI SOL those probe bytes render raw on minimal
-    # terminal emulators ("+q6E616D65" garbage at the login prompt) --
-    # and an inbound DCS at the prompt is worse: the line discipline
-    # echoes it and eats it as a username, corrupting real logins.
-    # Ubuntu's systemd 255 predates the feature, hence no garbage on
-    # the Ubuntu nodes.
-    #
-    # NixOS's serial-getty@.service ExecStart passes ${TERM}, but
-    # NOTHING sets it, so every getty start probes: each SOL disconnect
-    # drops carrier, agetty exits, systemd respawns -- probe repeats.
-    # The serial getty is the image's only TERM-less TTY unit
-    # (debug-shell.service carries TERM=linux; /dev/console services
-    # inherit PID1's TERM or fall back without probing), so one drop-in
-    # fixes the whole class.
-    #
-    # The drop-in goes to the INSTANCE directory, not the template's:
-    # systemd reads drop-ins for an instance from BOTH the template's
-    # and the instance's own <unit>.d (systemd.unit(5)), and the
-    # template's serial-getty@.service.d is already symlinked into the
-    # etc tree by the units machinery -- the etc builder cannot add
-    # leaves inside it (ln: Permission denied; the store is
-    # read-only). The tty is DERIVED from the site's console facts, not
-    # hardcoded: if the site ever moves its serial console, the drop-in
-    # follows. With TERM preset, systemd's setup_term_environment()
-    # returns before reaching the probe (confirmed in v260.5
-    # exec-invoke.c). vt102 is util-linux's own serial default
-    # (DEFAULT_STERM): conservative (no color claims), present in
-    # ncurses. Side effect: the fallback path's COLORTERM=truecolor is
-    # no longer added -- honest for a serial console. Kept in reserve:
-    # the per-tty kernel cmdline parameter systemd.tty.term.ttyS1=<term>
-    # (consulted BEFORE the probe; the registry could render it if a
-    # future unit ever needs it), and TERM=dumb, which additionally
-    # silences the OSC 3008 contexts and TTY reset (gated on
-    # TERM != dumb) but cripples console sessions.
-    (lib.mkIf (serialConsole != null) {
-      "systemd/system/serial-getty@${serialConsole}.service.d/10-term.conf".text = ''
-        [Service]
-        Environment=TERM=vt102
-      '';
-    })
   ];
 
   # The hostname comes from the kernel cmdline (systemd.hostname=,
@@ -838,6 +794,47 @@ in
   # hands out a wheel-member session with no password to anyone with
   # BMC console access.
   services.getty.autologinUser = lib.mkIf (cluster != null) (lib.mkForce null);
+
+  # systemd >= 258: when PID 1 starts a service on a TTY whose unit
+  # declares no TERM, it "makes up" one -- and for a SERIAL tty that
+  # means interrogating the console first with an XTGETTCAP probe
+  # (DCS +q with hex-encoded "name" = 6E616D65), then waiting out an
+  # answer. On IPMI SOL those probe bytes render raw on minimal
+  # terminal emulators ("+q6E616D65" garbage at the login prompt) --
+  # and an inbound DCS at the prompt is worse: the line discipline
+  # echoes it and eats it as a username, corrupting real logins.
+  # Ubuntu's systemd 255 predates the feature, hence no garbage on the
+  # Ubuntu nodes.
+  #
+  # NixOS's serial-getty ExecStart passes $TERM, but NOTHING sets it,
+  # so every getty start probes: each SOL disconnect drops carrier,
+  # agetty exits, systemd respawns -- probe repeats. The serial getty
+  # is the image's only TERM-less TTY unit (debug-shell.service
+  # carries TERM=linux; /dev/console services inherit PID1's TERM or
+  # fall back without probing), so this one setting fixes the class.
+  #
+  # It rides the template unit definition itself
+  # (systemd.services."serial-getty@"), which NixOS's getty module
+  # already overrides -- the module system merges both into the one
+  # generated overrides.conf. (An environment.etc drop-in under
+  # EITHER the template's or the instance's .d directory cannot be
+  # built: the units machinery symlinks those directories into the
+  # etc tree, and the etc builder cannot create leaves inside a
+  # symlinked store dir -- proven twice by real build failures.)
+  # With TERM preset, systemd's setup_term_environment() returns
+  # before reaching the probe (confirmed in v260.5 exec-invoke.c).
+  # vt102 is util-linux's own serial default (DEFAULT_STERM):
+  # conservative (no color claims), present in ncurses. Side effect:
+  # the fallback path's COLORTERM=truecolor is no longer added --
+  # honest for a serial console. Kept in reserve: the per-tty kernel
+  # cmdline parameter systemd.tty.term.ttyS1=<term> (consulted BEFORE
+  # the probe; the registry could render it if a future unit ever
+  # needs it), and TERM=dumb, which additionally silences the OSC 3008
+  # contexts and TTY reset (gated on TERM != dumb) but cripples
+  # console sessions. Gated on the site declaring a serial console
+  # (serialConsole above); generic builds keep stock behavior.
+  systemd.services."serial-getty@".environment.TERM =
+    lib.mkIf (serialConsole != null) "vt102";
 
   # ------------------------------------------------------------------
   # SITE IMAGE HYGIENE: the netboot base is NixOS INSTALLER media, and
