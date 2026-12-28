@@ -347,6 +347,42 @@ in
         Netboot: NixOS ${config.system.nixos.release}, ${profileName} profile
       '';
     })
+    # systemd >= 258: when PID 1 starts a service on a TTY whose unit
+    # declares no TERM, it "makes up" one -- and for a SERIAL tty that
+    # means interrogating the console first with an XTGETTCAP probe
+    # (DCS +q with hex-encoded "name" = 6E616D65), then waiting out an
+    # answer. On IPMI SOL those probe bytes render raw on minimal
+    # terminal emulators ("+q6E616D65" garbage at the login prompt) --
+    # and an inbound DCS at the prompt is worse: the line discipline
+    # echoes it and eats it as a username, corrupting real logins.
+    # Ubuntu's systemd 255 predates the feature, hence no garbage on
+    # the Ubuntu nodes.
+    #
+    # NixOS's serial-getty@.service ExecStart passes ${TERM}, but
+    # NOTHING sets it, so every getty start probes: each SOL disconnect
+    # drops carrier, agetty exits, systemd respawns -- probe repeats.
+    # The serial getty is the image's only TERM-less TTY unit
+    # (debug-shell.service carries TERM=linux; /dev/console services
+    # inherit PID1's TERM or fall back without probing), so one drop-in
+    # fixes the whole class.
+    #
+    # With TERM preset, systemd's setup_term_environment() returns
+    # before reaching the probe (confirmed in v260.5 exec-invoke.c).
+    # vt102 is util-linux's own serial default (DEFAULT_STERM):
+    # conservative (no color claims), present in ncurses. Side effect:
+    # the fallback path's COLORTERM=truecolor is no longer added --
+    # honest for a serial console. Kept in reserve: the per-tty kernel
+    # cmdline parameter systemd.tty.term.ttyS1=<term>, which the same
+    # function consults BEFORE probing (registry-renderable if a future
+    # unit ever needs it); and TERM=dumb, which additionally silences
+    # the OSC 3008 contexts and TTY reset (gated on TERM != dumb) but
+    # cripples console sessions.
+    {
+      "systemd/system/serial-getty@.service.d/10-term.conf".text = ''
+        [Service]
+        Environment=TERM=vt102
+      '';
+    }
   ];
 
   # The hostname comes from the kernel cmdline (systemd.hostname=,
