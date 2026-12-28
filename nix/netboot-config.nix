@@ -68,9 +68,9 @@
 # layout, not two.
 #   hostKeys is set ONLY in site builds (lib.mkIf): in generic builds
 #   the openssh module default applies (rsa + ed25519 generated at boot).
-{ cluster ? null, profileConfig ? null }:
+{ cluster ? null, profileConfig ? null, profileName ? "base" }:
 
-{ modulesPath, lib, pkgs, ... }:
+{ modulesPath, lib, pkgs, config, ... }:
 
 let
   # Site features activate only when cluster data is provided.
@@ -336,14 +336,15 @@ in
       }) bakedHostKeys)
     ))
     (lib.mkIf (cluster != null) {
+      # Identification banner, not policy: which system and which image
+      # profile (base today; GPU profiles later -- the profile name is
+      # threaded in from the image build, which knows it). Replaces the
+      # netboot module's stock banner, which claims the "nixos" and
+      # "root" accounts have EMPTY passwords -- true for the generic
+      # installer image, FALSE for site images (both locked); that lie
+      # sent the first on-site console debugging session in circles.
       "issue".text = ''
-
-        Network-booted cluster node.
-        Console logins are disabled by policy: root's password is locked
-        and local accounts carry no password hashes. Administrative
-        access is ssh with a registered key. For hands-on work, an
-        emergency root shell may be available on the serial console
-        (systemd.debug_shell) when the boot cmdline enables it.
+        Netboot: NixOS ${config.system.nixos.release}, ${profileName} profile
       '';
     })
   ];
