@@ -135,6 +135,22 @@ let
   # omit the field) = stock behavior, no debug shell, no handoff.
   debugShell = if cluster == null then null else cluster.nixos.debugShell or null;
 
+  # SERIAL CONSOLE TTY: parsed from the site's console facts (ch.nix
+  # nixos.console). systemd's getty-generator puts the serial getty on
+  # the LAST console= that is a serial tty; the site declares exactly
+  # one ("console=tty0 console=ttyS1,115200"). Null when the cluster
+  # declares no console or ends on a VT -- generic builds and VT-only
+  # consoles get stock behavior (no serial getty to fix).
+  serialConsole =
+    let
+      raw = if cluster == null then "" else cluster.nixos.console or "";
+      consoleArgs =
+        lib.filter (s: lib.hasPrefix "console=" s) (lib.splitString " " raw);
+      lastTty = builtins.head
+        (lib.splitString "," (lib.removePrefix "console=" (lib.last consoleArgs)));
+    in
+      if consoleArgs == [ ] || !lib.hasPrefix "ttyS" lastTty then null else lastTty;
+
   # Local directory the baked keys are embedded at (also the bind-mount
   # target of the overlay below). Mirrors the anchor-side path
   # <anchor>/etc/ssh/netboot_host_keys (the anchor shadows the rootfs
@@ -366,23 +382,31 @@ in
     # inherit PID1's TERM or fall back without probing), so one drop-in
     # fixes the whole class.
     #
-    # With TERM preset, systemd's setup_term_environment() returns
-    # before reaching the probe (confirmed in v260.5 exec-invoke.c).
-    # vt102 is util-linux's own serial default (DEFAULT_STERM):
-    # conservative (no color claims), present in ncurses. Side effect:
-    # the fallback path's COLORTERM=truecolor is no longer added --
-    # honest for a serial console. Kept in reserve: the per-tty kernel
-    # cmdline parameter systemd.tty.term.ttyS1=<term>, which the same
-    # function consults BEFORE probing (registry-renderable if a future
-    # unit ever needs it); and TERM=dumb, which additionally silences
-    # the OSC 3008 contexts and TTY reset (gated on TERM != dumb) but
-    # cripples console sessions.
-    {
-      "systemd/system/serial-getty@.service.d/10-term.conf".text = ''
+    # The drop-in goes to the INSTANCE directory, not the template's:
+    # systemd reads drop-ins for an instance from BOTH the template's
+    # and the instance's own <unit>.d (systemd.unit(5)), and the
+    # template's serial-getty@.service.d is already symlinked into the
+    # etc tree by the units machinery -- the etc builder cannot add
+    # leaves inside it (ln: Permission denied; the store is
+    # read-only). The tty is DERIVED from the site's console facts, not
+    # hardcoded: if the site ever moves its serial console, the drop-in
+    # follows. With TERM preset, systemd's setup_term_environment()
+    # returns before reaching the probe (confirmed in v260.5
+    # exec-invoke.c). vt102 is util-linux's own serial default
+    # (DEFAULT_STERM): conservative (no color claims), present in
+    # ncurses. Side effect: the fallback path's COLORTERM=truecolor is
+    # no longer added -- honest for a serial console. Kept in reserve:
+    # the per-tty kernel cmdline parameter systemd.tty.term.ttyS1=<term>
+    # (consulted BEFORE the probe; the registry could render it if a
+    # future unit ever needs it), and TERM=dumb, which additionally
+    # silences the OSC 3008 contexts and TTY reset (gated on
+    # TERM != dumb) but cripples console sessions.
+    (lib.mkIf (serialConsole != null) {
+      "systemd/system/serial-getty@${serialConsole}.service.d/10-term.conf".text = ''
         [Service]
         Environment=TERM=vt102
       '';
-    }
+    })
   ];
 
   # The hostname comes from the kernel cmdline (systemd.hostname=,
