@@ -541,10 +541,14 @@ let
   #                                          shared /etc/systemd/system/
   #                                          <label>.mount (cluster
   #                                          diskLabels) via a wants symlink
+  #   { label = "buf1"; ro = true; }         read-only view: activate the
+  #                                          image's shared <label>ro.mount
+  #                                          (/<label>ro; cluster.roViews)
   #   { label = "buf1"; mount = "/buf1ro";   special: custom mountpoint or
-  #     options = [ "ro" ]; }                options -- the persistent dir
-  #                                          carries the unit FILE and the
-  #                                          wants symlink points through
+  #     options = [ "ro" ]; }                options beyond the catalog --
+  #                                          the persistent dir carries the
+  #                                          unit FILE and the wants
+  #                                          symlink points through
   #                                          /persistent at it. Mount units
   #                                          create their mountpoint at
   #                                          start time (systemd
@@ -595,25 +599,39 @@ let
     let
       n = checkedNodes.${name};
       diskLabels = cluster.diskLabels or [ ];
+      roViews = cluster.roViews or [ ];
     in
     map (d:
       let
         label = trim (toString (d.label or ""));
         opts = map (o: trim (toString o)) (d.options or [ ]);
+        roView = (d.ro or false) == true;
         mount = if d.mount or null == null then "/${label}" else trim (toString d.mount);
-        plain = opts == [ ] && mount == "/${label}";
+        # imageUnit = the entry activates a shared IMAGE unit (the plain
+        # house pattern, or a fleet read-only view) -- wants symlink only,
+        # no per-node file. Anything else renders a per-node unit file.
+        plain = !roView && opts == [ ] && mount == "/${label}";
+        imageUnit = roView || plain;
+        unitName = if roView then "${label}ro.mount"
+                   else lib.removePrefix "/" mount + ".mount";
       in
       assert lib.assertMsg (lib.strings.match "[A-Za-z0-9._-]+" label != null)
         "registry: node ${name}: disk label '${label}' is not a usable filesystem label";
       assert lib.assertMsg (lib.all (o: lib.strings.match "[A-Za-z0-9.,_+-]+" o != null) opts)
         "registry: node ${name}: disk options for '${label}' contain characters outside [A-Za-z0-9.,_+-]";
+      assert lib.assertMsg (!(d.ro or false) || (d.mount or null == null && opts == [ ]))
+        "registry: node ${name}: ro disk entry for '${label}' uses the fleet's read-only view; do not combine ro with mount/options";
       assert lib.assertMsg (lib.strings.match "/[A-Za-z0-9._-]+" mount != null)
         "registry: node ${name}: mountpoint '${mount}' for '${label}' must be a single simple path component (systemd unit-name escaping is not implemented)";
+      assert lib.assertMsg (!roView -> lib.elem label roViews)
+        "registry: node ${name}: read-only disk entry '${label}' activates the image's shared <label>ro.mount, but '${label}' is not in cluster.roViews (add it there, or use mount/options to render a per-node file in the node's persistent dir)";
       assert lib.assertMsg (plain -> lib.elem label diskLabels)
         "registry: node ${name}: plain disk entry '${label}' activates the image's shared <label>.mount, but '${label}' is not in cluster.diskLabels (add it there, or give the entry explicit mount/options to render a per-node file in the node's persistent dir)";
-      assert lib.assertMsg (!plain -> lib.all (l: mount != "/${l}") diskLabels)
-        "registry: node ${name}: special disk entry for '${label}' at ${mount} would collide with the image's mount unit of a fleet label";
-      { inherit label mount opts plain; unitName = lib.removePrefix "/" mount + ".mount"; }
+      assert lib.assertMsg (!imageUnit ->
+        (lib.all (l: mount != "/${l}") diskLabels) &&
+        (lib.all (l: mount != "/${l}ro") roViews))
+        "registry: node ${name}: special disk entry for '${label}' at ${mount} would collide with the image's mount unit of a fleet label or its read-only view";
+      { inherit label mount opts imageUnit unitName; }
     ) (n.disks or [ ]);
 
   # Per-node bundle, validated: disks with unit names, fabrics normalized.
@@ -665,7 +683,7 @@ let
   persistentWantsLines = lib.concatLists (map (n:
     map (d:
       "${n.mac} ${n.name} ${d.unitName} " +
-      (if d.plain
+      (if d.imageUnit
        then "/etc/systemd/system/${d.unitName}"
        else "/persistent/etc/systemd/system/${d.unitName}"))
       n.disks
@@ -683,13 +701,13 @@ let
     ${lib.concatStringsSep "\n" persistentWantsLines}
   '';
 
-  # Per-node persistent FILES: special disk mount units and NM fabric
-  # keyfiles. Plain disk entries need no file (they activate image units),
-  # so an all-plain cluster renders an empty persistent tree and apply.sh
-  # skips it.
+  # Per-node persistent FILES: disk mount units beyond the fleet catalog
+  # (plain and ro entries activate image units and need no file), and NM
+  # fabric keyfiles. A cluster whose entries are all catalog activations
+  # renders an empty persistent tree and apply.sh skips it.
   persistentFiles = lib.concatMap (n:
     (lib.concatMap (d:
-      lib.optionals (!d.plain) [{
+      lib.optionals (!d.imageUnit) [{
         name = "persistent/${n.mac}/etc/systemd/system/${d.unitName}";
         path = pkgs.writeText "persistent-mount-${n.name}-${d.unitName}" ''
           # netboot-registry-managed mount unit -- GENERATED CONTENT, DO NOT EDIT.

@@ -128,6 +128,9 @@ let
   mdadmConf = if cluster == null then "" else cluster.nixos.mdadmConf or "";
   useNodeExporter =
     if cluster == null then false else cluster.nodeExporter or false;
+  # Labels that also get a fleet-rendered READ-ONLY view at /<label>ro
+  # (the house convention for the buf* NVMe scratch arrays).
+  roViews = if cluster == null then [ ] else cluster.roViews or [ ];
 
   # DEBUG SHELL: which tty gets PID 1's early rescue shell
   # (systemd.debug_shell= on the cmdline, rendered into every nixos
@@ -267,6 +270,21 @@ in
       wantedBy = [ ];
       mountConfig.TimeoutSec = "10s";
     }) diskLabels)
+    # READ-ONLY VIEWS: the house convention mounts a read-only second view
+    # of a labeled filesystem at /<label>ro (cluster.roViews -- the buf*
+    # NVMe scratch arrays today; a node wants it when something must read
+    # the array without being able to write it). Same sharing shape as the
+    # rw units: ONE image-rendered unit, per-node activation via the
+    # node's persistent dir -- nodes hold symlinks, never copies. Mount
+    # units create their mountpoints at start time, so the ro mountpoints
+    # need no tmpfiles entries.
+    (map (label: {
+      what = "/dev/disk/by-label/${label}";
+      where = "/${label}ro";
+      options = "noatime,nodiratime,ro";
+      wantedBy = [ ];
+      mountConfig.TimeoutSec = "10s";
+    }) roViews)
   ];
 
   systemd.automounts = lib.mkMerge [
