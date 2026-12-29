@@ -49,7 +49,8 @@
 #                                             options = [ "ro" ]; }              # special: per-node file
 #         ];
 #         fabrics = [                     # optional; private-fabric NM keyfiles
-#                                           { mac = "aa:bb:cc:dd:ee:ff";
+#                                           { mac = "aa:bb:cc:dd:ee:ff";   # factory MAC (how NM finds the port)
+#                                             clonedMac = "02:02:0a:0a:0a:08"; # optional house-assigned MAC
 #                                             address = "10.10.10.3/24";
 #                                             mtu = 9000; id = "netboot-fabric"; }
 #         ];
@@ -579,12 +580,15 @@ let
     let
       id = if f.id or null == null then "netboot-fabric" else trim (toString f.id);
       mac = normMac f.mac;
+      clonedMac = if f.clonedMac or null == null then null else normMac f.clonedMac;
       addr = trim (toString f.address);
       mtu = f.mtu or null;
       ipv6 = if f.ipv6 or null == null then "disabled" else trim (toString f.ipv6);
     in
     assert lib.assertMsg (macOk mac)
       "registry: node ${name}: fabric entry needs a valid primary-MAC-format address ('${toString f.mac}')";
+    assert lib.assertMsg (clonedMac == null || macOk clonedMac)
+      "registry: node ${name}: fabric clonedMac '${toString f.clonedMac}' is not a valid MAC";
     assert lib.assertMsg (lib.strings.match "([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}" addr != null)
       "registry: node ${name}: fabric address '${addr}' must be CIDR (e.g. 10.10.10.3/24)";
     assert lib.assertMsg (mtu == null || lib.strings.match "[0-9]+" (toString mtu) != null)
@@ -593,7 +597,7 @@ let
       "registry: node ${name}: fabric id '${id}' has invalid characters";
     assert lib.assertMsg (lib.elem ipv6 [ "disabled" "auto" "link-local" ])
       "registry: node ${name}: fabric ipv6 must be one of disabled/auto/link-local ('${ipv6}')";
-    { inherit id addr mtu ipv6; mac = mac; };
+    { inherit id addr mtu ipv6 clonedMac; mac = mac; };
 
   checkPersistentDisks = name:
     let
@@ -623,7 +627,10 @@ let
         "registry: node ${name}: ro disk entry for '${label}' uses the fleet's read-only view; do not combine ro with mount/options";
       assert lib.assertMsg (lib.strings.match "/[A-Za-z0-9._-]+" mount != null)
         "registry: node ${name}: mountpoint '${mount}' for '${label}' must be a single simple path component (systemd unit-name escaping is not implemented)";
-      assert lib.assertMsg (!roView -> lib.elem label roViews)
+      # NB: implication direction -- only a RO entry requires the label in
+      # roViews. (A first draft wrote !roView -> ..., which fires for every
+      # plain entry whose label isn't a ro view.)
+      assert lib.assertMsg (roView -> lib.elem label roViews)
         "registry: node ${name}: read-only disk entry '${label}' activates the image's shared <label>ro.mount, but '${label}' is not in cluster.roViews (add it there, or use mount/options to render a per-node file in the node's persistent dir)";
       assert lib.assertMsg (plain -> lib.elem label diskLabels)
         "registry: node ${name}: plain disk entry '${label}' activates the image's shared <label>.mount, but '${label}' is not in cluster.diskLabels (add it there, or give the entry explicit mount/options to render a per-node file in the node's persistent dir)";
@@ -734,7 +741,7 @@ let
           type=ethernet
 
           [ethernet]
-          mac-address=${f.mac}${lib.optionalString (f.mtu != null) "\nmtu=${toString f.mtu}"}
+          mac-address=${f.mac}${lib.optionalString (f.mtu != null) "\nmtu=${toString f.mtu}"}${lib.optionalString (f.clonedMac != null) "\n# House-assigned MAC (the Ubuntu config's pre-up ifconfig hw ether\n# equivalent): NM sets it when the connection activates.\ncloned-mac-address=${f.clonedMac}"}
 
           [ipv4]
           method=manual
