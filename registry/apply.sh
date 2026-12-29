@@ -67,9 +67,23 @@
 #                   etc.) stay resolvable. Removes stale data files left
 #                   by earlier layouts (registry.{hosts,dhcp-hosts} in
 #                   /etc/dnsmasq.d; hosts in /etc/netboot-registry).
-#   persistent dirs materialize <persistent-root>/by-mac/<mac> anchors and
-#                   <persistent-root>/<name> -> by-mac/<mac> symlinks, plus a
-#                   per-node ssh host key inside each anchor (generated once).
+#   persistent dirs materialize <persistent-root>/by-mac/<mac> persistent
+#                   directories (MAC-keyed; the data follows the machine)
+#                   and <persistent-root>/<name> -> by-mac/<mac> symlinks
+#                   (what nodes mount), plus a per-node ssh host key inside
+#                   each one (generated once).
+#   persistent data per-node cluster features inside each node's persistent
+#                   dir: the wants directory of netboot-persistent.target
+#                   (ALWAYS created, possibly empty -- the boot worker
+#                   mirrors it and starts the target), one wants symlink
+#                   per persistent-wants manifest line (plain disk labels
+#                   activate the image's shared mount units; special
+#                   entries point at unit files carried by the persistent
+#                   dir itself), the rendered per-node unit files, and NM
+#                   fabric keyfiles (0600). Withdrawals are limited to
+#                   registry-owned content: wants links absent from the
+#                   manifest (the directory is wholly registry-owned) and
+#                   marker-carrying files absent from the artifact tree.
 #   shared shadow   render <persistent-root>/by-shared/etc/shadow from the
 #                   head node's password source (default /etc/shadow --
 #                   the head node IS the single source of truth for admin
@@ -243,7 +257,7 @@ If intentional: rm $RESULT, then rerun."
     ART=$(readlink -f "$RESULT")
     missing=""
     for f in etc-hosts.managed exports.managed dnsmasq-registry.conf \
-             dnsmasq-registry.dhcp-hosts persistent-dirs admin-users; do
+             dnsmasq-registry.dhcp-hosts persistent-dirs admin-users persistent-wants; do
       [ -r "$ART/$f" ] || missing="$missing $f"
     done
     if [ -n "$missing" ]; then
@@ -381,6 +395,9 @@ fi
 CSHADOW="${NIX_NETBOOT_CLUSTER_SHADOW:-/etc/shadow}"
 SHARED_SHADOW="$PROOT/by-shared/etc/shadow"
 ADMIN_NAMES=$(grep -v '^#' "$ART/admin-users" | awk 'NF')
+# Persistent-side wants directory (rootfs-layout path inside each node's
+# persistent dir).
+WANTS_REL="etc/systemd/system/netboot-persistent.target.wants"
 
 # ---- /etc/hosts ------------------------------------------------------------
 # New content = current file minus (our old marker block) minus (any line
@@ -492,6 +509,27 @@ if [ "$MODE" = diff ]; then
     else
       echo "  destination: $SHARED_SHADOW (absent; CREATED on apply)"
     fi
+  fi
+  echo "=== per-node persistent data under $PROOT ==="
+  grep -v '^#' "$ART/persistent-wants" | awk 'NF' \
+    | while read -r mac name linkname target; do
+        link="$PROOT/by-mac/$mac/$WANTS_REL/$linkname"
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+          echo "  $name: $linkname -> $target  (already in place)"
+        else
+          echo "  $name: $linkname -> $target  (NEW or retargeted)"
+        fi
+      done
+  if [ -d "$ART/persistent" ]; then
+    while IFS= read -r f; do
+      mac=${f%%/*}; relpath=${f#*/}
+      dst="$PROOT/by-mac/$mac/$relpath"
+      if [ -f "$dst" ] && cmp -s "$dst" "$ART/persistent/$f"; then
+        echo "  $mac: $relpath (unchanged)"
+      else
+        echo "  $mac: $relpath (NEW or changed)"
+      fi
+    done < <(cd "$ART/persistent" && find . -type f | sed 's|^\./||')
   fi
   if [ -n "$TFTPDIR" ]; then
     echo "=== TFTP tree under $TFTPDIR ==="
@@ -744,17 +782,17 @@ fi
 mkdir -p "$PROOT/by-mac"
 : > "$TMP/mid-mismatch"
 grep -v '^#' "$ART/persistent-dirs" | awk 'NF' | while read -r mac name; do
-  anchor="$PROOT/by-mac/$mac"
-  # The anchor SHADOWS THE ROOTFS LAYOUT where possible (sysadmin
-  # convention: one layout to learn): ssh host keys live at the same
-  # path they will occupy on the node, /etc/ssh/netboot_host_keys.
-  mkdir -p "$anchor/etc/ssh/netboot_host_keys"
+  pdir="$PROOT/by-mac/$mac"
+  # The node's persistent dir SHADOWS THE ROOTFS LAYOUT where possible
+  # (sysadmin convention: one layout to learn): ssh host keys live at the
+  # same path they will occupy on the node, /etc/ssh/netboot_host_keys.
+  mkdir -p "$pdir/etc/ssh/netboot_host_keys"
   ln -sfn "by-mac/$mac" "$PROOT/$name"
   # Per-node ssh host key: the netboot image presents it once /persistent
   # is mounted (bind-mounted over the baked-in key by
-  # nixos-persistent-keys). Generated ONCE at anchor creation; re-runs
-  # keep the existing key so node identity never churns.
-  key="$anchor/etc/ssh/netboot_host_keys/ssh_host_ed25519_key"
+  # nixos-persistent-keys). Generated ONCE when the dir is materialized;
+  # re-runs keep the existing key so node identity never churns.
+  key="$pdir/etc/ssh/netboot_host_keys/ssh_host_ed25519_key"
   if [ ! -s "$key" ]; then
     ssh-keygen -t ed25519 -N "" \
       -C "netboot persistent host key $name ($mac)" \
@@ -771,9 +809,9 @@ grep -v '^#' "$ART/persistent-dirs" | awk 'NF' | while read -r mac name; do
   # checked after it.)
   mid_declared=$(awk -v m="$mac" '$1 == m { print $2 }' "$ART/machine-ids" 2>/dev/null)
   if [ -n "$mid_declared" ]; then
-    midfile="$anchor/etc/machine-id"
+    midfile="$pdir/etc/machine-id"
     if [ -s "$midfile" ] && [ "$(cat "$midfile")" != "$mid_declared" ]; then
-      echo "$name: anchor has $(cat "$midfile"), registry declares $mid_declared" \
+      echo "$name: persistent dir has $(cat "$midfile"), registry declares $mid_declared" \
         >> "$TMP/mid-mismatch"
     elif [ ! -s "$midfile" ]; then
       printf '%s\n' "$mid_declared" > "$midfile"
@@ -784,11 +822,91 @@ grep -v '^#' "$ART/persistent-dirs" | awk 'NF' | while read -r mac name; do
 done
 if [ -s "$TMP/mid-mismatch" ]; then
   echo "$0: machine-id MISMATCH -- node identity must not churn; reconcile" \
-       "the registry value with the anchor (which one is right is a human decision):" >&2
+       "the registry value with the persistent dir (which one is right is a human decision):" >&2
   cat "$TMP/mid-mismatch" >&2
   exit 1
 fi
-echo "persistent: anchors + host keys + symlinks materialized under $PROOT"
+echo "persistent: persistent dirs + host keys + symlinks materialized under $PROOT"
+
+# ---- per-node persistent data -------------------------------------------------
+# Cluster features that live in the node's persistent dir rather than the
+# image: per-node disk-mount activation (netboot-persistent.target.wants),
+# per-node mount unit files for entries beyond the house mountbylabel
+# pattern, and NM fabric keyfiles. The image's boot worker presents these
+# at boot: it binds the persistent dir's NetworkManager system-connections
+# over the rootfs dir and mirrors the persistent wants dir into /run (a
+# first-class unit search path; /etc/systemd/system itself is a read-only
+# store symlink on NixOS) before starting the target. Everything here is
+# idempotent; withdrawals touch registry-owned content only.
+# Uniform pipeline: EVERY non-head node's persistent dir gets the wants
+# directory, even when empty, so the worker's mirror-and-start step
+# behaves identically fleet-wide (and on blh3-class nodes the empty run
+# proves the plumbing).
+grep -v '^#' "$ART/persistent-dirs" | awk 'NF' \
+  | while read -r mac name; do
+      mkdir -p "$PROOT/by-mac/$mac/$WANTS_REL"
+    done
+
+# Wants symlinks, manifest-driven. Targets are node-side ABSOLUTE paths:
+# the plain house pattern activates the image's shared <label>.mount;
+# special entries point at unit files carried by the persistent dir
+# itself, reached through the node's /persistent mount. The symlink pairs
+# are collected for the withdrawal check below (the loop runs in a
+# pipeline subshell; the temp file is shared state that needs no subshell
+# exit).
+: > "$TMP/wants-pairs"
+grep -v '^#' "$ART/persistent-wants" | awk 'NF' \
+  | while read -r mac name linkname target; do
+      ln -sfn "$target" "$PROOT/by-mac/$mac/$WANTS_REL/$linkname"
+      echo "persistent: $name: wants link $linkname -> $target"
+      echo "$mac $linkname" >> "$TMP/wants-pairs"
+    done
+
+# Per-node rendered files (special mount units, NM keyfiles). Paths under
+# ART/persistent/<mac>/ are rootfs-layout paths and map verbatim into the
+# node's persistent dir. Keyfiles are private to the node: 0600;
+# everything else 0644.
+if [ -d "$ART/persistent" ]; then
+  while IFS= read -r -d '' f; do
+    rel=${f#"$ART/persistent/"}   # <mac>/etc/...
+    mac=${rel%%/*}
+    relpath=${rel#*/}
+    name=$(awk -v m="$mac" '$1 == m { print $2; exit }' "$ART/persistent-dirs" 2>/dev/null)
+    case "$relpath" in
+      etc/NetworkManager/system-connections/*) mode=600 ;;
+      *) mode=644 ;;
+    esac
+    mkdir -p "$PROOT/by-mac/$mac/$(dirname "$relpath")"
+    install -m "$mode" "$f" "$PROOT/by-mac/$mac/$relpath"
+    echo "persistent: ${name:-$mac}: installed $relpath"
+  done < <(find "$ART/persistent" -type f -print0)
+fi
+
+# Withdrawals. Wants links: the directory is wholly registry-owned, so any
+# link not in the current manifest goes. Files: only marker-carrying files
+# absent from the current artifact tree -- machine-id and ssh host keys
+# carry no marker and hand-made persistent-dir content is never marked.
+while IFS= read -r -d '' link; do
+  rel=${link#"$PROOT/by-mac/"}   # <mac>/<WANTS_REL>/<linkname>
+  mac=${rel%%/*}
+  linkname=$(basename "$link")
+  grep -Fxq "$mac $linkname" "$TMP/wants-pairs" || {
+    rm -f "$link"
+    echo "persistent: withdrew wants link for $mac: $linkname (no longer in registry)"
+  }
+done < <(find "$PROOT/by-mac" -path "*/$WANTS_REL/*" -type l -print0 2>/dev/null)
+while IFS= read -r -d '' f; do
+  grep -q "netboot-registry-managed" "$f" 2>/dev/null || continue
+  rel=${f#"$PROOT/by-mac/"}
+  mac=${rel%%/*}
+  relpath=${rel#*/}
+  [ -e "$ART/persistent/$mac/$relpath" ] && continue
+  rm -f "$f"
+  echo "persistent: withdrew $mac/$relpath (no longer in registry)"
+done < <(find "$PROOT/by-mac" -type f \
+           \( -path "*/etc/systemd/system/*" \
+              -o -path "*/etc/NetworkManager/system-connections/*" \) \
+           -print0 2>/dev/null)
 
 # ---- shared shadow -----------------------------------------------------------
 # ONE fleet-wide password fragment: the registry's adminUsers entries,

@@ -6,9 +6,18 @@
 #
 #   etc-hosts.managed   managed block for /etc/hosts (marker-delimited)
 #   exports.managed     managed block for /etc/exports (marker-delimited)
-#   persistent-dirs     manifest of persistent-storage anchors to materialize
+#   persistent-dirs     manifest of per-node persistent directories to
+#                       materialize
+#   machine-ids         manifest of declared per-node machine identities
 #   admin-users         manifest of local admin account names (cluster
 #                       adminUsers) consumed by the shared-shadow render
+#   persistent-wants    per-node activation of cluster feature units, one
+#                       wants-symlink line per entry
+#                       (<mac> <node> <linkname> <node-side-target>)
+#   persistent/<mac>/...  per-node persistent files, rootfs-layout paths:
+#                       mount units for disk entries beyond the house
+#                       mountbylabel pattern, and NetworkManager keyfiles
+#                       for the private fabric
 #   nixos-paths         TFTP/HTTP tree locations for the PXE artifacts
 #   pxelinux.cfg/<profile>     shared menu, per pxe profile in use
 #   pxe-symlinks        manifest of hexip -> shared-menu symlinks to manage
@@ -29,11 +38,21 @@
 #     nodes = {
 #       <name> = {
 #         mac     = "aa:bb:cc:dd:ee:ff";  # primary NIC: DHCP + PXE + persistent
-#         ip      = "10.0.0.n";           #   anchor key; required, no placeholders
+#         ip      = "10.0.0.n";           #   persistent key; required, no placeholders
 #         ipmi    = { mac = "..."; ip = "10.0.1.n"; };    # optional BMC
 #         role    = "compute";            # free-form; "head" = no /persistent
 #         pxe     = null;                 # null = no PXE file managed yet
 #         aliases = [ "oldname" ];        # optional extra DNS names
+#         disks   = [                     # optional; per-node local-disk mounts
+#                                           { label = "buf1"; }                  # house pattern: /<label>
+#                                           { label = "buf1"; mount = "/buf1ro";
+#                                             options = [ "ro" ]; }              # special: per-node file
+#         ];
+#         fabrics = [                     # optional; private-fabric NM keyfiles
+#                                           { mac = "aa:bb:cc:dd:ee:ff";
+#                                             address = "10.10.10.3/24";
+#                                             mtu = 9000; id = "netboot-fabric"; }
+#         ];
 #       };
 #     };
 #   }
@@ -143,7 +162,7 @@ let
     (assertUnique "primary IPs" ethIps)
     (assertUnique "IPMI MACs" ipmiMacs)
     (assertUnique "IPMI IPs" ipmiIps)
-    (assertUnique "MACs (all interfaces)" (ethMacs ++ ipmiMacs))
+    (assertUnique "MACs (all interfaces)" (ethMacs ++ ipmiMacs ++ fabricMacs))
   ];
 
   # ---- /etc/hosts block ----------------------------------------------------
@@ -208,7 +227,7 @@ let
   # independent of fleet size. Per-node exports would scale /etc/exports
   # with the cluster AND couple node boot-time mounts to deploy ordering;
   # whole-tree keeps the exports block constant (policy, not node data)
-  # and lets any node mount its anchor as long as NFS is up. Client
+  # and lets any node mount its persistent dir as long as NFS is up. Client
   # subnet(s) and options are site policy, declared in the cluster data
   # (nfs.clients / nfs.options); a missing or empty declaration is a
   # build-time error, consistent with the placeholder-free rule.
@@ -303,7 +322,7 @@ let
   # ---- persistent-storage manifest -----------------------------------------
   # One line per netboot node:  <mac> <name>
   # The apply script materializes:
-  #   <persistentRoot>/by-mac/<mac>      real dir   (chassis-stable anchor)
+  #   <persistentRoot>/by-mac/<mac>      real dir   (chassis-stable key)
   #   <persistentRoot>/<name> -> by-mac/<mac>   symlink (what nodes mount)
   # Head nodes are excluded (they are not netbooted and own their disks).
 
@@ -313,7 +332,8 @@ let
   persistentManifest = ''
     # persistent-root: ${cluster.persistentRoot}
     # Registry persistent-storage manifest: <primary-mac> <node-name>
-    # Anchor dirs are MAC-keyed (the chassis-stable property), symlinks are
+    # Persistent dirs are MAC-keyed (the chassis-stable property: data
+    # follows the machine), symlinks are
     # functional-name-keyed (what nodes mount over /persistent).
     ${lib.concatStringsSep "\n"
       (map (name: "${normMac checkedNodes.${name}.mac} ${name}") persistentNodes)}
@@ -326,7 +346,7 @@ let
   # shared menu), created/removed by the apply script -- the hand-era tree
   # shape, restored: hexip entries point at named menu files, never at
   # per-node generated files. Only the iPXE scripts are per-node, and they
-  # are keyed by MAC -- the same key as the persistent-storage anchors.
+  # are keyed by MAC -- the same key as the persistent directories.
   #
   # The dispatcher resolves the boot NIC's MAC via iPXE's ${netX/mac}
   # built-in setting (note the escaped antiquotation below: Nix must not
@@ -423,14 +443,14 @@ let
         # repo) and redeploy with the registry apply script.
         # systemd.hostname= (not bare hostname=) is honored by systemd
         # PID 1 in EARLY boot -- before units load, which is what lets
-        # the image's %H mount unit expand to this node's anchor path.
+        # the image's %H mount unit expand to this node's persistent path.
         # It also puts the right name in the DHCP request, so dnsmasq
         # registers it in DNS.
         # systemd.machine_id= (when the node declares one) gives PID 1
         # a stable machine identity from the first instruction:
         # journald and any machine-id consumer see the same value every
         # boot, with no NFS dependency. The apply script records the
-        # same value in the node's anchor as /persistent/etc/machine-id,
+        # same value in the node's persistent dir as /persistent/etc/machine-id,
         # where the image's overlay worker bind-mounts it over
         # /etc/machine-id once /persistent is up.
         # nokaslr: KASLR's randomized decompression target clobbered the
@@ -482,9 +502,9 @@ let
   # DECLARE a stable machine identity. The per-node iPXE script renders
   # it onto the cmdline (systemd.machine_id=, honored by PID 1 from the
   # first instruction); the apply script records the same value in the
-  # node's anchor as /persistent/etc/machine-id, where the image's
+  # node's persistent dir as /persistent/etc/machine-id, where the image's
   # overlay worker bind-mounts it over /etc/machine-id once /persistent
-  # is up. Absent = no cmdline parameter and no anchor record.
+  # is up. Absent = no cmdline parameter and no persistent-dir record.
   machineIdsManifest = ''
     # machine-id: <primary-mac> <machine-id>
   '' + lib.concatStringsSep "\n"
@@ -506,6 +526,209 @@ let
     ${lib.concatStringsSep "\n" (map (u: u.name) (cluster.adminUsers or [ ]))}
   '';
 
+  # ---- per-node persistent data ----------------------------------------------
+  # Per-node state that lives in the node's persistent DIRECTORY (MAC-keyed,
+  # <persistentRoot>/by-mac/<mac>, mounted by the node at /persistent)
+  # instead of the image: which local disks the node mounts, and its
+  # private-fabric NetworkManager profiles. The image stays node-agnostic;
+  # the persistent dir shadows the rootfs layout, so the image's boot
+  # worker presents the content at the paths it already looks at (NM
+  # keyfile bind, wants-dir mirror + netboot-persistent.target).
+  #
+  # disks entries:
+  #   { label = "buf1"; }                    plain: the house mountbylabel
+  #                                          pattern -- activate the image's
+  #                                          shared /etc/systemd/system/
+  #                                          <label>.mount (cluster
+  #                                          diskLabels) via a wants symlink
+  #   { label = "buf1"; mount = "/buf1ro";   special: custom mountpoint or
+  #     options = [ "ro" ]; }                options -- the persistent dir
+  #                                          carries the unit FILE and the
+  #                                          wants symlink points through
+  #                                          /persistent at it. Mount units
+  #                                          create their mountpoint at
+  #                                          start time (systemd
+  #                                          mount_enter_mounting), so
+  #                                          per-node mountpoints need no
+  #                                          tmpfiles plumbing.
+  #
+  # fabrics entries: NM keyfiles for the private fabric (static address,
+  # MAC-matched, never the default route).
+  #
+  # Design rules:
+  #   * Plain entries REQUIRE their label in cluster.diskLabels: the image
+  #     must own the unit they activate. A plain entry for an unknown label
+  #     is a build-time error (a dangling wants symlink would fail the
+  #     target at boot).
+  #   * Special mountpoints must NOT collide with a fleet label's
+  #     mountpoint: same-name units from two sources invite shadowing
+  #     confusion ("/buf1ro" is fine; "/buf1" as a special entry is not).
+  #   * Everything is validated here, placeholder-free like the rest of
+  #     the registry.
+
+  persistentDataNodes = lib.filter (name:
+    let n = checkedNodes.${name}; in
+    (n.disks or [ ]) != [ ] || (n.fabrics or [ ]) != [ ]
+  ) (lib.filter (name: checkedNodes.${name}.role or "" != "head") nodeNames);
+
+  checkPersistentFabric = name: f:
+    let
+      id = if f.id or null == null then "netboot-fabric" else trim (toString f.id);
+      mac = normMac f.mac;
+      addr = trim (toString f.address);
+      mtu = f.mtu or null;
+      ipv6 = if f.ipv6 or null == null then "disabled" else trim (toString f.ipv6);
+    in
+    assert lib.assertMsg (macOk mac)
+      "registry: node ${name}: fabric entry needs a valid primary-MAC-format address ('${toString f.mac}')";
+    assert lib.assertMsg (lib.strings.match "([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}" addr != null)
+      "registry: node ${name}: fabric address '${addr}' must be CIDR (e.g. 10.10.10.3/24)";
+    assert lib.assertMsg (mtu == null || lib.strings.match "[0-9]+" (toString mtu) != null)
+      "registry: node ${name}: fabric mtu '${toString mtu}' must be an integer";
+    assert lib.assertMsg (lib.strings.match "[A-Za-z0-9._-]+" id != null)
+      "registry: node ${name}: fabric id '${id}' has invalid characters";
+    assert lib.assertMsg (lib.elem ipv6 [ "disabled" "auto" "link-local" ])
+      "registry: node ${name}: fabric ipv6 must be one of disabled/auto/link-local ('${ipv6}')";
+    { inherit id addr mtu ipv6; mac = mac; };
+
+  checkPersistentDisks = name:
+    let
+      n = checkedNodes.${name};
+      diskLabels = cluster.diskLabels or [ ];
+    in
+    map (d:
+      let
+        label = trim (toString (d.label or ""));
+        opts = map (o: trim (toString o)) (d.options or [ ]);
+        mount = if d.mount or null == null then "/${label}" else trim (toString d.mount);
+        plain = opts == [ ] && mount == "/${label}";
+      in
+      assert lib.assertMsg (lib.strings.match "[A-Za-z0-9._-]+" label != null)
+        "registry: node ${name}: disk label '${label}' is not a usable filesystem label";
+      assert lib.assertMsg (lib.all (o: lib.strings.match "[A-Za-z0-9.,_+-]+" o != null) opts)
+        "registry: node ${name}: disk options for '${label}' contain characters outside [A-Za-z0-9.,_+-]";
+      assert lib.assertMsg (lib.strings.match "/[A-Za-z0-9._-]+" mount != null)
+        "registry: node ${name}: mountpoint '${mount}' for '${label}' must be a single simple path component (systemd unit-name escaping is not implemented)";
+      assert lib.assertMsg (plain -> lib.elem label diskLabels)
+        "registry: node ${name}: plain disk entry '${label}' activates the image's shared <label>.mount, but '${label}' is not in cluster.diskLabels (add it there, or give the entry explicit mount/options to render a per-node file in the node's persistent dir)";
+      assert lib.assertMsg (!plain -> lib.all (l: mount != "/${l}") diskLabels)
+        "registry: node ${name}: special disk entry for '${label}' at ${mount} would collide with the image's mount unit of a fleet label";
+      { inherit label mount opts plain; unitName = lib.removePrefix "/" mount + ".mount"; }
+    ) (n.disks or [ ]);
+
+  # Per-node bundle, validated: disks with unit names, fabrics normalized.
+  # Also enforces uniqueness WITHIN a node (unit/link names and fabric ids
+  # both land as filenames in the same persistent dir).
+  persistentNodeData = name:
+    let
+      disks = checkPersistentDisks name;
+      fabrics = map (f: checkPersistentFabric name f) (checkedNodes.${name}.fabrics or [ ]);
+      linkNames = map (d: d.unitName) disks;
+      fabIds = map (f: f.id) fabrics;
+    in
+    assert lib.assertMsg
+      (lib.length (lib.unique linkNames) == lib.length linkNames)
+      "registry: node ${name}: duplicate disk mount unit name(s): ${lib.concatStringsSep ", " linkNames}";
+    assert lib.assertMsg
+      (lib.length (lib.unique fabIds) == lib.length fabIds)
+      "registry: node ${name}: duplicate fabric connection id(s): ${lib.concatStringsSep ", " fabIds}";
+    {
+      mac = normMac checkedNodes.${name}.mac;
+      inherit name disks fabrics;
+    };
+
+  persistentData = map persistentNodeData persistentDataNodes;
+
+  # Head nodes are not netbooted and get no persistent dir, so disks/fabrics
+  # on one is site-data confusion. Checked over ALL nodes: the per-node
+  # validation below only ever sees non-head nodes, so a check there would
+  # be dead code.
+  assertNoHeadPersistentData = map (name:
+    let n = checkedNodes.${name}; in
+    assert lib.assertMsg ((n.disks or [ ]) == [ ] || n.role or "" != "head")
+      "registry: node ${name}: head nodes are not netbooted and get no persistent dir -- disks belong on netboot nodes";
+    assert lib.assertMsg ((n.fabrics or [ ]) == [ ] || n.role or "" != "head")
+      "registry: node ${name}: head nodes are not netbooted and get no persistent dir -- fabrics belong on netboot nodes";
+    true
+  ) nodeNames;
+
+  # Global fabric-MAC uniqueness: a fabric NIC is as much an identity as a
+  # primary NIC or BMC. (Empty until some node declares fabrics.)
+  fabricMacs = map (f: f.mac) (lib.concatLists (map (n: n.fabrics) persistentData));
+
+  # The wants-symlink manifest. apply.sh creates the wants directory in
+  # EVERY non-head node's persistent dir (uniform pipeline: the worker
+  # mirrors it and starts the target even when empty) and realizes one
+  # symlink per line. Targets are node-side ABSOLUTE paths: plain entries
+  # point at the image's shared mount units; special entries at unit files
+  # the persistent dir itself carries, through the node's /persistent mount.
+  persistentWantsLines = lib.concatLists (map (n:
+    map (d:
+      "${n.mac} ${n.name} ${d.unitName} " +
+      (if d.plain
+       then "/etc/systemd/system/${d.unitName}"
+       else "/persistent/etc/systemd/system/${d.unitName}"))
+      n.disks
+  ) persistentData);
+
+  persistentWantsManifest = ''
+    # persistent-wants: <primary-mac> <node-name> <linkname> <node-side-target>
+    # Per-node activation of cluster feature units, installed by the apply
+    # script into the node's persistent dir
+    # (<persistentRoot>/by-mac/<mac>/etc/systemd/system/
+    # netboot-persistent.target.wants/). The image's boot worker mirrors
+    # this directory into /run/systemd/system/ and starts
+    # netboot-persistent.target. GENERATED CONTENT, DO NOT EDIT;
+    # redeploy with the registry apply script.
+    ${lib.concatStringsSep "\n" persistentWantsLines}
+  '';
+
+  # Per-node persistent FILES: special disk mount units and NM fabric
+  # keyfiles. Plain disk entries need no file (they activate image units),
+  # so an all-plain cluster renders an empty persistent tree and apply.sh
+  # skips it.
+  persistentFiles = lib.concatMap (n:
+    (lib.concatMap (d:
+      lib.optionals (!d.plain) [{
+        name = "persistent/${n.mac}/etc/systemd/system/${d.unitName}";
+        path = pkgs.writeText "persistent-mount-${n.name}-${d.unitName}" ''
+          # netboot-registry-managed mount unit -- GENERATED CONTENT, DO NOT EDIT.
+          # Regenerate from the node registry and redeploy with the
+          # registry apply script.
+          [Unit]
+          Description=${d.label} at ${d.mount} (${n.name})
+          [Mount]
+          What=/dev/disk/by-label/${d.label}
+          Where=${d.mount}
+          Options=noatime,nodiratime${lib.optionalString (d.opts != [ ]) ",${lib.concatStringsSep "," d.opts}"}
+          TimeoutSec=10s
+        '';
+      }]) n.disks)
+    ++ (map (f: {
+        name = "persistent/${n.mac}/etc/NetworkManager/system-connections/${f.id}.nmconnection";
+        path = pkgs.writeText "persistent-keyfile-${n.name}-${f.id}" ''
+          # netboot-registry-managed NetworkManager keyfile -- GENERATED CONTENT, DO NOT EDIT.
+          # Regenerate from the node registry and redeploy with the
+          # registry apply script. Private fabric: static address, MAC
+          # matched, never the default route.
+          [connection]
+          id=${f.id}
+          type=ethernet
+
+          [ethernet]
+          mac-address=${f.mac}${lib.optionalString (f.mtu != null) "\nmtu=${toString f.mtu}"}
+
+          [ipv4]
+          method=manual
+          address1=${f.addr}
+          never-default=true
+
+          [ipv6]
+          method=${f.ipv6}
+        '';
+      }) n.fabrics)
+  ) persistentData;
+
   # ---- artifacts ---------------------------------------------------------------
 
   artifacts = pkgs.linkFarm "registry-artifacts" (
@@ -518,7 +741,9 @@ let
       { name = "persistent-dirs"; path = pkgs.writeText "persistent-dirs" persistentManifest; }
       { name = "machine-ids"; path = pkgs.writeText "machine-ids" machineIdsManifest; }
       { name = "admin-users"; path = pkgs.writeText "admin-users" adminUsersManifest; }
+      { name = "persistent-wants"; path = pkgs.writeText "persistent-wants" persistentWantsManifest; }
     ]
+    ++ persistentFiles
     ++ lib.optionals (cluster ? nixos) [
       { name = "nixos-paths"; path = pkgs.writeText "nixos-paths" nixosPaths; }
     ]
@@ -534,5 +759,5 @@ let
   );
 
 in
-assert lib.all lib.id (assertUniqueness ++ assertPxeProfiles);
+assert lib.all lib.id (assertUniqueness ++ assertPxeProfiles ++ assertNoHeadPersistentData);
 artifacts
